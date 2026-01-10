@@ -1,0 +1,29 @@
+cluster.name: observability
+network.host: 0.0.0.0
+discovery.type: single-node
+
+plugins.security.disabled: false
+
+# Transport TLS (required)
+plugins.security.ssl.transport.pemcert_filepath: esnode.pem
+plugins.security.ssl.transport.pemkey_filepath: esnode-key.pem
+plugins.security.ssl.transport.pemtrustedcas_filepath: root-ca.pem
+plugins.security.ssl.transport.enforce_hostname_verification: false
+
+plugins.security.nodes_dn:
+  - "CN=opensearch-node,OU=Observability,O=OpensearchModule,C=GR"
+
+plugins.security.authcz.admin_dn:
+  - "CN=opensearch-admin,OU=Observability,O=OpensearchModule,C=GR"
+
+# HTTP TLS (to check if needed)
+plugins.security.ssl.http.enabled: true
+plugins.security.ssl.http.pemcert_filepath: esnode.pem
+plugins.security.ssl.http.pemkey_filepath: esnode-key.pem
+plugins.security.ssl.http.pemtrustedcas_filepath: root-ca.pem
+
+# We will /can initialize via securityadmin.sh (compose service security-init)
+plugins.security.allow_default_init_securityindex: false
+
+# Keep demo certs disallowed
+plugins.security.allow_unsafe_democertificates: false

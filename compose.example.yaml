@@ -1,0 +1,213 @@
+name: observability
+
+services:
+  config-init:
+    image: opensearchproject/opensearch:3
+    container_name: observability-config-init
+    restart: "no"
+    user: "0:0"
+    networks:
+      - obsnet
+    volumes:
+      - opensearch-config:/target
+      - ./certs:/src/certs:ro
+      - ./opensearch/opensearch-security/internal_users.yml:/src/internal_users.yml:ro
+    entrypoint: /bin/sh
+    command:
+      - -eu
+      - -c
+      - |
+          echo "[config-init] checking inputs..."
+          test -f /src/certs/ca/ca.pem
+          test -f /src/certs/node/node.pem
+          test -f /src/certs/node/node-key.pem
+          test -f /src/certs/admin/admin.pem
+          test -f /src/certs/admin/admin-key-pkcs8.pem
+          test -f /src/internal_users.yml
+
+          echo "[config-init] seeding default OpenSearch config into named volume (if empty)..."
+          if [ ! -f /target/jvm.options ]; then
+            mkdir -p /target
+            cp -a /usr/share/opensearch/config/. /target/
+          fi
+
+          echo "[config-init] removing demo certs (kirk) from config volume..."
+          rm -f /target/kirk.pem /target/kirk-key.pem /target/kirk.jks /target/truststore.jks || true
+
+          echo "[config-init] overlaying TLS materials..."
+          cp -f /src/certs/ca/ca.pem                 /target/root-ca.pem
+          cp -f /src/certs/node/node.pem             /target/esnode.pem
+          cp -f /src/certs/node/node-key.pem         /target/esnode-key.pem
+          cp -f /src/certs/admin/admin.pem           /target/admin.pem
+          cp -f /src/certs/admin/admin-key-pkcs8.pem /target/admin-key.pem
+
+          echo "[config-init] overlaying security config..."
+          mkdir -p /target/opensearch-security
+          cp -f /src/internal_users.yml /target/opensearch-security/internal_users.yml
+
+          echo "[config-init] fixing permissions/ownership..."
+          chmod 0700 /target || true
+          chmod 0600 /target/opensearch.yml 2>/dev/null || true
+          chmod 0600 /target/root-ca.pem /target/esnode.pem /target/admin.pem /target/opensearch-security/internal_users.yml
+          chmod 0600 /target/esnode-key.pem /target/admin-key.pem || true
+          chown -R 1000:1000 /target || true
+
+          echo "[config-init] done."
+
+
+  opensearch:
+    image: opensearchproject/opensearch:3
+    container_name: observability-opensearch
+    restart: unless-stopped
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+    environment:
+      discovery.type: single-node
+      cluster.name: observability
+      node.name: opensearch-1
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_INITIAL_ADMIN_PASSWORD}
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+      bootstrap.memory_lock: "true"
+
+      # Prevent install_demo_configuration.sh from running - to be checked
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+      - opensearch-config:/usr/share/opensearch/config
+      - ./opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
+    networks:
+      - obsnet
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --max-time 2 --cacert /usr/share/opensearch/config/root-ca.pem -u admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD} https://127.0.0.1:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+
+
+  security-init:
+    image: opensearchproject/opensearch:3
+    container_name: observability-security-init
+    restart: "no"
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    networks:
+      - obsnet
+    volumes:
+      - opensearch-config:/usr/share/opensearch/config:ro
+    entrypoint: /bin/sh
+    command:
+      - -eu
+      - -c
+      - |
+          echo "[security-init] waiting for OpenSearch..."
+          for i in $(seq 1 60); do
+            if curl -sS -k --max-time 2 https://opensearch:9200 >/dev/null 2>&1; then
+              echo "[security-init] OpenSearch is reachable."
+              break
+            fi
+            sleep 2
+          done
+
+          echo "[security-init] running securityadmin.sh (HTTPS)..."
+          /usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh \
+            -cd /usr/share/opensearch/config/opensearch-security/ \
+            -icl -nhnv \
+            -cacert /usr/share/opensearch/config/root-ca.pem \
+            -cert   /usr/share/opensearch/config/admin.pem \
+            -key    /usr/share/opensearch/config/admin-key.pem \
+            -h opensearch -p 9200
+
+          echo "[security-init] done."
+
+
+  dashboards:
+    image: opensearchproject/opensearch-dashboards:3
+    container_name: observability-dashboards
+    restart: unless-stopped
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      security-init:
+        condition: service_completed_successfully
+    environment:
+      OPENSEARCH_DASHBOARDS_PASSWORD: ${OPENSEARCH_DASHBOARDS_PASSWORD}
+      OPENSEARCH_DASHBOARDS_USERNAME: dashboards_server
+    volumes:
+      - ./dashboards/opensearch_dashboards.yml:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro
+      - ./certs:/usr/share/opensearch-dashboards/certs:ro
+    ports:
+      - "127.0.0.1:${DASHBOARDS_PORT:-5601}:5601"
+    networks:
+      - obsnet
+
+
+  fluent-bit:
+    image: fluent/fluent-bit:3.1
+    container_name: observability-fluent-bit
+    restart: unless-stopped
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      security-init:
+        condition: service_completed_successfully
+    environment:
+      ENV_MODE: ${ENV_MODE:-dev} # dev|prod
+      OPENSEARCH_HOST: opensearch
+      OPENSEARCH_PORT: "9200"
+      OPENSEARCH_USER: ${OPENSEARCH_INGEST_USER:-admin}
+      OPENSEARCH_PASS: ${OPENSEARCH_INGEST_PASS:-${OPENSEARCH_INITIAL_ADMIN_PASSWORD}}
+    networks:
+      - obsnet
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - ./fluent-bit/fluent-bit-dev.conf:/fluent-bit/etc/fluent-bit-dev.conf:ro
+      - ./fluent-bit/fluent-bit-prod.conf:/fluent-bit/etc/fluent-bit-prod.conf:ro
+      - ./certs:/fluent-bit/certs:ro
+    command:
+      - /bin/sh
+      - -c
+      - >
+        /fluent-bit/bin/fluent-bit
+        -c /fluent-bit/etc/fluent-bit-${ENV_MODE}.conf
+
+
+  bootstrap:
+    image: curlimages/curl:8.10.1
+    container_name: observability-bootstrap
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      security-init:
+        condition: service_completed_successfully
+    environment:
+      OS_URL: "https://opensearch:9200"
+      OS_USER: ${OPENSEARCH_BOOTSTRAP_USER:-admin}
+      OS_PASS: ${OPENSEARCH_BOOTSTRAP_PASS:-${OPENSEARCH_INITIAL_ADMIN_PASSWORD}}
+      OS_CA_CERT: "/work/certs/ca/ca.pem"
+      PERF_RETENTION_DAYS: ${PERF_RETENTION_DAYS:-90}
+      PERF_DEV_RETENTION_DAYS: ${PERF_DEV_RETENTION_DAYS:-30}
+      LOGS_DEV_RETENTION_DAYS: ${LOGS_DEV_RETENTION_DAYS:-14}
+    volumes:
+      - ./bootstrap/init.sh:/work/init.sh:ro
+      - ./certs:/work/certs:ro
+    entrypoint: ["/bin/sh", "/work/init.sh"]
+    networks:
+      - obsnet
+    restart: "no"
+
+networks:
+  obsnet:
+    driver: bridge
+
+volumes:
+  opensearch-data:
+  opensearch-config:

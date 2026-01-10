@@ -1,0 +1,64 @@
+# Secrets / local env
+.env
+.env.*.local
+
+# Local compose file
+compose.yaml
+compose.override.yaml
+compose.*.override.yaml
+compose.local.yaml
+compose.*.local.yaml
+
+# Local app configs
+opensearch/opensearch.yml
+dashboards/opensearch_dashboards.yml
+
+# Generated OpenSearch security artifact
+opensearch/opensearch-security/internal_users.yml
+opensearch/opensearch-security/roles_mapping.yml
+
+
+# Generated TLS material
+certs/admin/**
+certs/ca/**
+certs/node/**
+certs/out/**
+!certs/.gitkeep
+!certs/**/.gitkeep
+
+# Generated OpenSSL config files
+certs/openssl-*.cnf
+
+# For generated cert artifacts
+certs/**/*.pem
+certs/**/*.crt
+certs/**/*.cer
+certs/**/*.csr
+certs/**/*.p12
+certs/**/*.pfx
+certs/**/*.jks
+certs/**/*_key
+certs/**/*-key
+
+# Runtime data / logs
+opensearch/data/**
+!opensearch/data/.gitkeep
+
+opensearch/logs/**
+!opensearch/logs/.gitkeep
+
+tmp/
+*.log
+
+opensearch/snapshots/
+
+fluent-bit/storage/
+fluent-bit/logs/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
