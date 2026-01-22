@@ -2,15 +2,10 @@
 
 OpenSearch + OpenSearch Dashboards + Fluent Bit.
 
-This stack supports:
+This stack runs in a **single mode** (no dev/prod split) and uses daily indices:
 
-* **Dev**
-
-  * Performance metrics → `perf-dev-*`
-  * Logs → `logs-dev-*`
-* **Prod**
-
-  * Performance metrics only → `perf-prod-*`
+* **Performance metrics** → `perf-*` (daily: `perf-YYYY.MM.DD`)
+* **Logs** → `logs-*` (daily: `logs-YYYY.MM.DD`)
 
 All communication with OpenSearch is secured via HTTPS and authenticated users.
 
@@ -21,19 +16,29 @@ All communication with OpenSearch is secured via HTTPS and authenticated users.
 * **OpenSearch**
 
   * Single-node (can be extended)
-  * TLS enabled (custom CA)
-  * Security plugin enabled (no demo config)
+  * TLS enabled using a custom Certificate Authority
+  * Security plugin enabled (no demo configuration)
+
 * **OpenSearch Dashboards**
 
-  * Connects via HTTPS
+  * Connects to OpenSearch via HTTPS
   * Uses a dedicated service user
+
 * **Fluent Bit**
 
-  * Ships container logs/metrics
+  * Ships container logs and metrics
   * Authenticates via basic auth over TLS
+  * Routes events into:
+
+    * `perf-*` when the record contains `"type": "perf"`
+    * `logs-*` otherwise
+
 * **Bootstrap container**
 
-  * Installs ISM policies and index templates
+  * Installs ISM policies and index templates for:
+
+    * `logs-*`
+    * `perf-*`
 
 ---
 
@@ -48,13 +53,13 @@ sudo sysctl -w vm.max_map_count=262144
 ### Docker
 
 * Docker Engine or Docker Desktop (Linux / WSL2)
-* Docker Compose v2+
+* Docker Compose v2 or newer
 
 ---
 
 ## Deployment Steps
 
-### 1) Clean reset (optional but recommended on first setup)
+### 1) Clean reset (optional, recommended for first setup)
 
 ```bash
 docker compose down -v --remove-orphans
@@ -74,22 +79,40 @@ At minimum, set:
 
 ```env
 OPENSEARCH_INITIAL_ADMIN_PASSWORD=strong_password_here
-OPENSEARCH_KIBANASERVER_PASSWORD=strong_password_here
-OPENSEARCH_KIBANAUSER_PASSWORD=strong_password_here
 ```
 
-Optional (if present, they will be used):
+Optional (defaults to the admin password if not set):
 
 ```env
-OPENSEARCH_DASHBOARDS_PASSWORD=...
-OPENSEARCH_INGEST_PASS=...
+OPENSEARCH_DASHBOARDS_PASSWORD=strong_password_here
+OPENSEARCH_INGEST_PASS=strong_password_here
 ```
 
-If not set, they default to the admin password.
+Optional retention configuration (defaults shown):
+
+```env
+PERF_RETENTION_DAYS=90
+LOGS_RETENTION_DAYS=14
+```
 
 ---
 
-### 3) Generate production certificates and security users
+### 3) Create required security files (mandatory)
+
+Before generating certificates, you **must create the security files manually**:
+
+```bash
+mkdir -p opensearch/opensearch-security
+touch opensearch/opensearch-security/internal_users.yml
+touch opensearch/opensearch-security/roles_mapping.yml
+```
+
+These files **must exist before running the certificate generation script**.
+If they do not exist, security initialization will fail.
+
+---
+
+### 4) Generate certificates and security users
 
 ```bash
 chmod +x scripts/generate-certs.sh
@@ -118,7 +141,7 @@ Generated artifacts:
 
 ---
 
-### 4) Start the stack
+### 5) Start the stack
 
 ```bash
 docker compose up -d
@@ -126,20 +149,22 @@ docker compose up -d
 
 Expected containers:
 
-* `observability-opensearch` → **Healthy**
-* `observability-security-init` → **Exited (success)**
-* `observability-dashboards` → **Started**
-* `observability-fluent-bit` → **Started**
-* `observability-bootstrap` → **Started**
+* `observability-opensearch` → Healthy
+* `observability-security-init` → Exited (success)
+* `observability-dashboards` → Started
+* `observability-fluent-bit` → Started
+* `observability-bootstrap` → Exited (success)
+
+The bootstrap container is a one-shot initializer and exits after installing policies and templates.
 
 ---
 
-### 5) Access OpenSearch Dashboards
+### 6) Access OpenSearch Dashboards
 
 Open in browser:
 
 ```
-https://127.0.0.1:5601
+http://localhost:5601
 ```
 
 Login with:
@@ -149,33 +174,16 @@ Login with:
 
 ---
 
-### 6) Create index patterns in Dashboards
+### 7) Index patterns in Dashboards
 
 In **Stack Management → Index Patterns**, create:
 
-* `perf-dev-*`
-* `logs-dev-*`
-* `perf-prod-*`
+* `logs-*`
+* `perf-*` (optional, only if you want to browse perf indices directly)
+
+If you use the provided saved objects (`dashboards/saved_objects.ndjson`), a `logs-*` pattern and visualizations are already included.
 
 ---
-
-## Verifying the Stack
-
-### Check OpenSearch health
-
-```bash
-curl --cacert certs/ca/ca.pem \
-  -u admin:$OPENSEARCH_INITIAL_ADMIN_PASSWORD \
-  https://127.0.0.1:9200
-```
-
-### Check security index exists
-
-```bash
-curl --cacert certs/ca/ca.pem \
-  -u admin:$OPENSEARCH_INITIAL_ADMIN_PASSWORD \
-  https://127.0.0.1:9200/_cat/indices/.opendistro_security?v
-```
 
 ---
 
@@ -192,44 +200,46 @@ This works reliably on:
 * Linux Docker Engine
 * WSL2 backend with proper mounts
 
-**Docker Desktop limitation:**
-On some Docker Desktop setups, this path is not exposed.
-If logs do not appear, Fluent Bit must be reconfigured to:
+Docker Desktop limitation:
+On some setups this path is not exposed. If logs do not appear, Fluent Bit must be reconfigured to use a different input (for example TCP or HTTP).
 
-* Use a different log source, or
-* Receive logs via TCP/HTTP input instead of filesystem tailing
+---
+
+## Perf vs Logs (Routing behavior)
+
+Fluent Bit routes records based on the JSON field `type`:
+
+* `"type": "perf"` → indexed into `perf-*`
+* Any other record → indexed into `logs-*`
+
+Performance metrics are **not automatic**. They exist only if applications emit perf events.
+
+Examples:
+
+**Perf event**
+
+```json
+{ "type": "perf", "event": "latency", "operation": "endpoint_transcribe", "value_ms": 42.8 }
+```
+
+**Normal log**
+
+```json
+{ "event": "whisper_rx", "bytes": 12345, "sr": 16000 }
+```
 
 ---
 
 ## Security Model Summary
 
-* TLS (custom CA)
+* TLS with a custom Certificate Authority
 * Separate users for:
 
   * Admin
   * Dashboards
   * Ingest
-* Deterministic, reproducible setup
+* Deterministic and reproducible setup
 
 This stack is intentionally strict and designed to be extended safely.
-
----
-
-## Notes
-
-OpenSearch Dashboards authenticates successfully but logs warnings related to missing cluster-level permissions, for example:
-
-```
-no permissions for [cluster:monitor/nodes/info]
-User [name=dashboards_server, backend_roles=[kibana_server]]
-```
-
-Dashboards loads and functions correctly, but some background checks may emit warnings.
-
-This happens because the `kibana_server` role provided by the default OpenSearch security configuration is intentionally minimal. When running without the demo installer, additional cluster-level permissions may be required depending on enabled plugins.
-
-Planned follow-up is to extend the `kibana_server` role with the minimal required cluster monitor permissions and re-apply the configuration using `securityadmin.sh`.
-
-This is a configuration hardening task, not a functional blocker.
 
 ---

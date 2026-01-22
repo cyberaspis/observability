@@ -7,12 +7,16 @@ OUT_DIR="${CERT_DIR}/out"
 SEC_DIR="${ROOT_DIR}/opensearch/opensearch-security"
 ENV_FILE="${ROOT_DIR}/.env"
 
+# Host UID/GID
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
 if [ ! -f "${ENV_FILE}" ]; then
   echo "ERROR: ${ENV_FILE} not found."
   exit 1
 fi
 
-# Helper: read KEY from .env safely (no eval; CRLF-safe; strips quotes) 
+# Helper: read KEY from .env safely (no eval; CRLF-safe; strips quotes)
 read_env () {
   key="$1"
   awk -F= -v "k=${key}" '
@@ -47,18 +51,18 @@ if [ -z "${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" ]; then
   exit 1
 fi
 
-# Sensible defaults (still deterministic):
+# Sensible defaults (deterministic):
 # - dashboards_server password defaults to admin password if not set
 # - ingest password defaults to admin password if not set
 : "${OPENSEARCH_DASHBOARDS_PASSWORD:=${OPENSEARCH_INITIAL_ADMIN_PASSWORD}}"
 : "${OPENSEARCH_INGEST_PASS:=${OPENSEARCH_INITIAL_ADMIN_PASSWORD}}"
 
-# Clean slate (idempotent) 
+# Clean slate (idempotent)
 rm -rf "${CERT_DIR}" 2>/dev/null || true
 mkdir -p "${CERT_DIR}/ca" "${CERT_DIR}/node" "${CERT_DIR}/admin" "${OUT_DIR}"
 mkdir -p "${SEC_DIR}"
 
-# OpenSSL configs (rewrite every run) 
+# OpenSSL configs (rewrite every run)
 CA_CNF="${CERT_DIR}/openssl-ca.cnf"
 NODE_CNF="${CERT_DIR}/openssl-node.cnf"
 ADMIN_CNF="${CERT_DIR}/openssl-admin.cnf"
@@ -125,6 +129,8 @@ EOF
 
 echo "Generating CA + node/admin certs with OpenSSL (inside Docker)..."
 docker run --rm \
+  -e HOST_UID="${HOST_UID}" \
+  -e HOST_GID="${HOST_GID}" \
   -v "${CERT_DIR}:/work" \
   alpine:3.20 sh -lc '
     set -eu
@@ -166,7 +172,9 @@ docker run --rm \
       -days 825 \
       -sha256
 
+    # Keep keys tight, but ensure host user owns them so the script can copy them.
     chmod 600 *-key.pem || true
+    chown -R "${HOST_UID}:${HOST_GID}" /work || true
   '
 
 cp "${OUT_DIR}/root-ca.pem"   "${CERT_DIR}/ca/ca.pem"
@@ -177,6 +185,8 @@ cp "${OUT_DIR}/admin-key.pem" "${CERT_DIR}/admin/admin-key.pem"
 
 echo "Converting admin key to PKCS#8..."
 docker run --rm \
+  -e HOST_UID="${HOST_UID}" \
+  -e HOST_GID="${HOST_GID}" \
   -v "${CERT_DIR}:/work" \
   alpine:3.20 sh -lc '
     set -eu
@@ -185,9 +195,10 @@ docker run --rm \
       -in /work/admin/admin-key.pem \
       -out /work/admin/admin-key-pkcs8.pem
     chmod 600 /work/admin/admin-key-pkcs8.pem || true
+    chown -R "${HOST_UID}:${HOST_GID}" /work/admin || true
   '
 
-# Hash helper (bcrypt) 
+# Hash helper (bcrypt)
 hash_pw () {
   pw="$1"
   HASH_LINE="$(
@@ -206,7 +217,7 @@ ADMIN_HASH="$(hash_pw "${OPENSEARCH_INITIAL_ADMIN_PASSWORD}")"
 DASHBOARDS_HASH="$(hash_pw "${OPENSEARCH_DASHBOARDS_PASSWORD}")"
 INGEST_HASH="$(hash_pw "${OPENSEARCH_INGEST_PASS}")"
 
-# internal_users.yml (v2) 
+# internal_users.yml
 cat > "${SEC_DIR}/internal_users.yml" <<EOF
 ---
 _meta:
@@ -235,6 +246,45 @@ ingest:
   description: "Ingest user for shippers (fluent-bit, etc.)"
 EOF
 
+# roles.yml
+cat > "${SEC_DIR}/roles.yml" <<'EOF'
+---
+_meta:
+  type: "roles"
+  config_version: 2
+
+telemetry_ingest:
+  reserved: false
+  description: "Allows ingest user to write telemetry docs into daily logs-* and perf-* indices."
+  cluster_permissions:
+    # harmless monitors, commonly required by clients
+    - "cluster:monitor/main"
+    - "cluster:monitor/health"
+
+    # allow bulk endpoints (your error is about indices:data/write/bulk)
+    - "indices:data/write/bulk"
+    - "indices:data/write/bulk*"
+
+  index_permissions:
+    - index_patterns:
+        - "logs-*"
+      allowed_actions:
+        - "create_index"
+        - "crud"
+        - "indices:data/write/bulk"
+        - "indices:data/write/bulk*"
+        - "indices:data/write/index"
+
+    - index_patterns:
+        - "perf-*"
+      allowed_actions:
+        - "create_index"
+        - "crud"
+        - "indices:data/write/bulk"
+        - "indices:data/write/bulk*"
+        - "indices:data/write/index"
+EOF
+
 # roles_mapping.yml
 cat > "${SEC_DIR}/roles_mapping.yml" <<'EOF'
 ---
@@ -252,7 +302,7 @@ kibana_server:
   users:
     - "dashboards_server"
 
-logstash:
+telemetry_ingest:
   reserved: false
   users:
     - "ingest"

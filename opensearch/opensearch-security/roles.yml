@@ -1,0 +1,35 @@
+---
+_meta:
+  type: "roles"
+  config_version: 2
+
+telemetry_ingest:
+  reserved: false
+  description: "Allows ingest user to write telemetry docs into daily logs-* and perf-* indices."
+  cluster_permissions:
+    # harmless monitors, commonly required by clients
+    - "cluster:monitor/main"
+    - "cluster:monitor/health"
+
+    # allow bulk endpoints (your error is about indices:data/write/bulk)
+    - "indices:data/write/bulk"
+    - "indices:data/write/bulk*"
+
+  index_permissions:
+    - index_patterns:
+        - "logs-*"
+      allowed_actions:
+        - "create_index"
+        - "crud"
+        - "indices:data/write/bulk"
+        - "indices:data/write/bulk*"
+        - "indices:data/write/index"
+
+    - index_patterns:
+        - "perf-*"
+      allowed_actions:
+        - "create_index"
+        - "crud"
+        - "indices:data/write/bulk"
+        - "indices:data/write/bulk*"
+        - "indices:data/write/index"
