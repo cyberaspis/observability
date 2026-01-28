@@ -1,0 +1,33 @@
+# VCS / meta
+.git
+.gitignore
+
+# Python caches
+__pycache__
+*.py[cod]
+
+# Virtual environments
+.venv
+venv
+env
+
+# IDE / OS
+.vscode
+.idea
+.DS_Store
+
+# Local env/secrets
+.env
+.env.*
+
+# Don’t bake runtime outputs into the image
+transcripts_export.csv
+latency_phase_summary.csv
+latency_step_summary.csv
+latency_samples.csv
+latency_top_offenders.csv
+llm_io_export.csv
+latency_empty.txt
+
+# Logs
+*.log
