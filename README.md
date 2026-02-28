@@ -2,7 +2,7 @@
 
 OpenSearch + OpenSearch Dashboards + Fluent Bit.
 
-This stack runs in a **single mode** (no dev/prod split) and uses daily indices:
+This stack runs in a **single mode** and uses daily indices:
 
 * **Performance metrics** → `perf-*` (daily: `perf-YYYY.MM.DD`)
 * **Logs** → `logs-*` (daily: `logs-YYYY.MM.DD`)
@@ -39,6 +39,8 @@ All communication with OpenSearch is secured via HTTPS and authenticated users.
 
     * `logs-*`
     * `perf-*`
+  * Imports saved Dashboards objects (index patterns + visualizations)
+  * Refreshes index field mappings
 
 ---
 
@@ -155,7 +157,17 @@ Expected containers:
 * `observability-fluent-bit` → Started
 * `observability-bootstrap` → Exited (success)
 
-The bootstrap container is a one-shot initializer and exits after installing policies and templates.
+The bootstrap container is a one-shot initializer and exits after:
+
+* Installing ISM policies and index templates
+* Importing saved objects from `dashboards/saved_objects.ndjson`
+* Refreshing index pattern field caches
+
+If dashboard initialization fails, inspect:
+
+```bash
+docker logs --tail 200 observability-bootstrap
+```
 
 ---
 
@@ -174,16 +186,22 @@ Login with:
 
 ---
 
-### 7) Index patterns in Dashboards
+### 7) Dashboard & Index Pattern Initialization
 
-In **Stack Management → Index Patterns**, create:
+The stack automatically imports:
 
-* `logs-*`
-* `perf-*` (optional, only if you want to browse perf indices directly)
+* `logs-*` index pattern
+* `perf-*` index pattern
+* Prebuilt visualizations
+* **ASR System Metrics** dashboard
 
-If you use the provided saved objects (`dashboards/saved_objects.ndjson`), a `logs-*` pattern and visualizations are already included.
+No manual index pattern creation is required.
 
----
+The main dashboard can be accessed after login via:
+
+```
+Dashboards → ASR System Metrics
+```
 
 ---
 

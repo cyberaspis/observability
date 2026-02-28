@@ -1,146 +1,72 @@
-#!/bin/sh
-set -eu
+#!/bin/bash
+set -euo pipefail
 
-OS_URL="${OS_URL:-http://opensearch:9200}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DASHBOARDS_FILE="${ROOT_DIR}/dashboards/saved_objects.ndjson"
 
-: "${OS_USER:?OS_USER is required}"
-: "${OS_PASS:?OS_PASS is required}"
+# Load .env automatically if present
+if [ -f "${ROOT_DIR}/.env" ]; then
+  set -a
+  . "${ROOT_DIR}/.env"
+  set +a
+fi
 
-OS_CA_CERT="${OS_CA_CERT:-/work/root-ca.pem}"
+: "${OPENSEARCH_INITIAL_ADMIN_PASSWORD:?OPENSEARCH_INITIAL_ADMIN_PASSWORD is required (set it in .env or export it)}"
 
-CURL_BASE_FLAGS="-fsS --connect-timeout 2 --max-time 10"
-AUTH_FLAGS="-u ${OS_USER}:${OS_PASS}"
+DASHBOARDS_PORT="${DASHBOARDS_PORT:-5601}"
+DASHBOARDS_URL="http://localhost:${DASHBOARDS_PORT}"
 
-TLS_FLAGS=""
-case "${OS_URL}" in
-  https://*)
-    if [ -f "${OS_CA_CERT}" ]; then
-      TLS_FLAGS="--cacert ${OS_CA_CERT}"
-    else
-      echo "ERROR: OS_URL is HTTPS but CA cert not found at ${OS_CA_CERT}"
-      exit 1
-    fi
-    ;;
-  http://*)
-    TLS_FLAGS=""
-    ;;
-  *)
-    echo "ERROR: OS_URL must start with http:// or https:// (got: ${OS_URL})"
-    exit 1
-    ;;
-esac
+echo "Importing ASR System Metrics Dashboard..."
+echo
 
-echo "Waiting for OpenSearch (auth-ready)..."
+echo "Waiting for OpenSearch Dashboards to be ready at ${DASHBOARDS_URL} ..."
+ready=0
 for i in $(seq 1 60); do
-  if curl ${CURL_BASE_FLAGS} ${TLS_FLAGS} ${AUTH_FLAGS} "${OS_URL}" >/dev/null 2>&1; then
-    echo "OpenSearch is reachable and authentication works."
+  if curl -sS -u "admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" \
+      "${DASHBOARDS_URL}/api/status" | grep -Eq 'available|"state"[[:space:]]*:[[:space:]]*"green"'; then
+    echo "Dashboards is ready!"
+    ready=1
     break
   fi
-  echo "Still waiting (${i}/60)..."
+  echo "   Attempt ${i}/60..."
   sleep 2
 done
 
-if ! curl ${CURL_BASE_FLAGS} ${TLS_FLAGS} ${AUTH_FLAGS} "${OS_URL}" >/dev/null; then
-  echo "ERROR: OpenSearch not reachable/auth failed after waiting."
+if [ "${ready}" -ne 1 ]; then
+  echo
+  echo "ERROR: Dashboards did not become ready."
+  echo "Check:"
+  echo "  docker logs --tail 200 observability-dashboards"
   exit 1
 fi
 
-PERF_RETENTION_DAYS="${PERF_RETENTION_DAYS:-90}"
-LOGS_RETENTION_DAYS="${LOGS_RETENTION_DAYS:-14}"
+echo
+echo "Importing saved objects..."
+curl -sS -X POST \
+  "${DASHBOARDS_URL}/api/saved_objects/_import?overwrite=true" \
+  -u "admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" \
+  -H "osd-xsrf: true" \
+  -H "securitytenant: global" \
+  --form file=@"${DASHBOARDS_FILE}"
 
-put_policy () {
-  policy_id="$1"
-  min_age="$2"
-  desc="$3"
+echo
+echo "Refreshing index pattern fields (logs-pattern, perf-pattern)..."
 
-  cat > /tmp/policy.json <<JSON
-{
-  "policy": {
-    "description": "${desc}",
-    "default_state": "hot",
-    "states": [
-      {
-        "name": "hot",
-        "actions": [],
-        "transitions": [
-          { "state_name": "delete", "conditions": { "min_index_age": "${min_age}" } }
-        ]
-      },
-      {
-        "name": "delete",
-        "actions": [ { "delete": {} } ],
-        "transitions": []
-      }
-    ]
-  }
-}
-JSON
+# Refresh index pattern field caches (best-effort; harmless if endpoint differs)
+curl -sS -X POST \
+  "${DASHBOARDS_URL}/api/index_patterns/index_pattern/logs-pattern/fields/refresh" \
+  -u "admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" \
+  -H "osd-xsrf: true" \
+  -H "securitytenant: global" >/dev/null || true
 
-  # Delete existing policy if present (idempotent)
-  curl ${CURL_BASE_FLAGS} ${TLS_FLAGS} ${AUTH_FLAGS} \
-    -X DELETE "${OS_URL}/_plugins/_ism/policies/${policy_id}" >/dev/null 2>&1 || true
+curl -sS -X POST \
+  "${DASHBOARDS_URL}/api/index_patterns/index_pattern/perf-pattern/fields/refresh" \
+  -u "admin:${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" \
+  -H "osd-xsrf: true" \
+  -H "securitytenant: global" >/dev/null || true
 
-  # Create / recreate
-  curl ${CURL_BASE_FLAGS} ${TLS_FLAGS} ${AUTH_FLAGS} \
-    -X PUT "${OS_URL}/_plugins/_ism/policies/${policy_id}" \
-    -H "Content-Type: application/json" \
-    --data-binary @/tmp/policy.json >/dev/null
-
-  echo "Installed policy: ${policy_id}"
-}
-
-put_template () {
-  template_name="$1"
-  pattern="$2"
-  policy_id="$3"
-
-  cat > /tmp/template.json <<JSON
-{
-  "index_patterns": ["${pattern}"],
-  "template": {
-    "settings": {
-      "index.number_of_shards": 1,
-      "index.number_of_replicas": 0,
-      "plugins.index_state_management.policy_id": "${policy_id}"
-    },
-    "mappings": {
-      "dynamic": true,
-      "properties": {
-        "@timestamp": { "type": "date" },
-
-        "type": { "type": "keyword" },
-        "service": { "type": "keyword" },
-        "event": { "type": "keyword" },
-        "status": { "type": "keyword" },
-        "correlation_id": { "type": "keyword" },
-
-        "operation": { "type": "keyword" },
-        "value_ms": { "type": "float" },
-
-        "ts": { "type": "double" },
-
-        "level": { "type": "keyword" },
-        "logger": { "type": "keyword" }
-      }
-    }
-  },
-  "priority": 200
-}
-JSON
-
-  curl ${CURL_BASE_FLAGS} ${TLS_FLAGS} ${AUTH_FLAGS} \
-    -X PUT "${OS_URL}/_index_template/${template_name}" \
-    -H "Content-Type: application/json" \
-    --data-binary @/tmp/template.json >/dev/null
-
-  echo "Installed template: ${template_name}"
-}
-
-# Install ISM policies + templates
-put_policy "perf-policy" "${PERF_RETENTION_DAYS}d" "Performance retention"
-put_policy "logs-policy" "${LOGS_RETENTION_DAYS}d" "Logs retention"
-
-put_template "perf-template" "perf-*" "perf-policy"
-put_template "logs-template" "logs-*" "logs-policy"
-
-echo "Bootstrap complete."
+echo
+echo "Dashboard import completed."
+echo "Access the dashboard at:"
+echo "  ${DASHBOARDS_URL}/app/dashboards#/view/asr-system-dashboard"
